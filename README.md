@@ -138,9 +138,13 @@ list selects all standalone Pods; `exclude_pod_ids` takes precedence.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install --group dev
 .venv/bin/python -m pytest
 ```
+
+Development dependencies, Python version metadata and pytest configuration live
+in `pyproject.toml`. The `dev` dependency group installs the test tools.
 
 The pytest suite lives in `tests/` and uses fake time and API responses. It does
 not create, rent or stop real Pods. Runnable scripts live in `bin/`.
