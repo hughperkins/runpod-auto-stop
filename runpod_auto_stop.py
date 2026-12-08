@@ -124,10 +124,11 @@ def check_lock(directory):
         os.close(fd)
 
 
-def api_key(config):
+def api_key(config, environ=None):
+    environ = os.environ if environ is None else environ
     for name in ('RUNPOD_API_KEY', 'RUNPOD_APIKEY'):
-        if os.environ.get(name):
-            return os.environ[name].strip()
+        if environ.get(name, '').strip():
+            return environ[name].strip()
     path = Path(config.key_file).expanduser()
     try:
         info = path.stat()
@@ -292,6 +293,7 @@ class Watchdog:
 
     def check(self, apply=False):
         self.state['last_attempt_at'] = self.clock()
+        self.state['last_mode'] = 'apply' if apply else 'dry-run'
         self.save()
         errors = []
         try:
@@ -381,7 +383,8 @@ def main(argv=None):
     check.add_argument('--apply', action='store_true', help='Actually stop Pods after the idle threshold')
     pulse = commands.add_parser('heartbeat', help='Record real workload activity; no API key required')
     pulse.add_argument('pod_id')
-    commands.add_parser('status', help='Show local state and time since the last successful check')
+    status = commands.add_parser('status', help='Show health/state; exit nonzero if stale or unhealthy')
+    status.add_argument('--max-age-seconds', type=float, default=900)
     args = parser.parse_args(argv)
     try:
         if args.config is not None and not args.config.exists():
@@ -394,11 +397,15 @@ def main(argv=None):
             return 0
         if args.command == 'status':
             state = read_json(directory / 'state.json') if (directory / 'state.json').exists() else {}
+            if not isinstance(state, dict) or not number(args.max_age_seconds, 1):
+                raise WatchdogError('Invalid state or status age limit')
             last = state.get('last_successful_check')
             print(json.dumps({'last_successful_check': timestamp(last) if number(last) else None,
                 'seconds_since_success': round(time.time() - last) if number(last) else None,
+                'mode': state.get('last_mode'),
                 'last_error': state.get('last_error'), 'pods': state.get('pods', {})}, indent=2))
-            return 0
+            return int(not number(last, time.time() - args.max_age_seconds, time.time() + 60)
+                       or bool(state.get('last_error')))
         with check_lock(directory) as acquired:
             if not acquired:
                 log('already_running')

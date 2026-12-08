@@ -60,6 +60,50 @@ active (e.g. every minute), and when it ends. It needs no API credentials and
 can run while a watchdog check holds its own lock. Heartbeat paths are on this
 jump host, not on the rented Pod.
 
+## Cron
+
+From this checkout, first print the proposed crontab without changing anything:
+
+```bash
+python3 install_cron.py --key-file ~/setenv_runpod.sh --apply
+```
+
+After review, install the five-minute job:
+
+```bash
+python3 install_cron.py --key-file ~/setenv_runpod.sh --apply --install
+```
+
+Omit `--apply` to commission in dry-run mode. Re-running the installer updates
+its marked block without duplicating it or changing unrelated jobs. To remove
+only this job, use `python3 install_cron.py --remove`. No cron job is installed
+merely by cloning, testing, or running a check.
+
+The generated job uses absolute paths, a `*/5 * * * *` schedule, GNU `timeout`
+(default 240 seconds plus 10 seconds before SIGKILL), and the watchdog's process
+lock. No background watchdog service or tmux session is required. The system's
+cron daemon and this jump host must be running. Changes to the checkout affect
+subsequent cron runs; keep it at a reviewed revision.
+
+The installer requires a private credential file because cron does not inherit
+the interactive shell's exported variables. It parses the file without executing
+it, and puts only its path in the crontab. Configuration, state and log paths
+containing spaces or cron's special `%` character are quoted/escaped.
+
+Inspect operation:
+
+```bash
+crontab -l
+tail -n 30 ~/.local/state/runpod-auto-stop/watchdog.log
+python3 runpod_auto_stop.py status
+```
+
+The JSON status includes the latest check mode (`apply` or `dry-run`). It exits
+nonzero when no successful check exists, the last check failed, or success is
+older than 15 minutes. Override that age with `status --max-age-seconds 600`.
+Logs are appended to `~/.local/state/runpod-auto-stop/watchdog.log`, created with
+mode 600; ordinary log rotation can be configured if needed.
+
 ## Configuration
 
 Optional JSON at `~/.config/runpod-auto-stop/config.json`, or `--config PATH`:
