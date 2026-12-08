@@ -50,10 +50,9 @@ def pod_id(value):
 
 @dataclasses.dataclass
 class Settings:
-    idle_seconds: int = 3600
-    max_sample_gap_seconds: int = 900
+    idle_observations: int = 12
     gpu_busy_percent: float = 1
-    cpu_busy_percent: float = 10
+    cpu_busy_percent: float = 2
     request_timeout_seconds: int = 20
     max_run_seconds: int = 240
     key_file: str = '~/.config/runpod-auto-stop/api-key'
@@ -62,7 +61,9 @@ class Settings:
     exclude_pod_ids: list[str] = dataclasses.field(default_factory=list)
 
     def validate(self):
-        for name in ('idle_seconds', 'max_sample_gap_seconds', 'request_timeout_seconds', 'max_run_seconds'):
+        if type(self.idle_observations) is not int or self.idle_observations < 1:
+            raise WatchdogError('idle_observations must be a positive integer')
+        for name in ('request_timeout_seconds', 'max_run_seconds'):
             if not number(getattr(self, name), 1):
                 raise WatchdogError(f'{name} must be positive')
         for name in ('gpu_busy_percent', 'cpu_busy_percent'):
@@ -246,79 +247,96 @@ def usage(pod, config):
     valid_gpus = len(gpu_values) == count and all(number(g, 0, 100) for g in gpu_values)
     metrics = {'cpu_percent': cpu if valid_cpu else None,
                'gpu_percent': gpu_values if valid_gpus else None}
-    if (valid_cpu and cpu >= config.cpu_busy_percent) or any(number(g, config.gpu_busy_percent, 100) for g in gpu_values):
+    if (valid_cpu and cpu > config.cpu_busy_percent) or any(number(g, config.gpu_busy_percent, 100) for g in gpu_values):
         return 'busy', metrics
     if not valid_cpu or not valid_gpus:
         return 'unknown', metrics
     return 'idle', metrics
 
 
+POLL_SECONDS = 300
+STATE_VERSION = 2
+STOPPED_STATUSES = {'EXITED', 'ERROR'}
+
+
+def parse_start(value):
+    try:
+        date = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+        return date.timestamp() if date.tzinfo is not None else None
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
 def observe(pod, previous, config, directory, now):
-    """Advance a sampled idle interval. Unknowns/gaps/restarts require a fresh hour."""
+    """Count five-minute slots since start or positive activity; missing slots are idle."""
     identifier = pod_id(pod.get('id'))
-    epoch = pod.get('startedAt')
-    if not isinstance(epoch, str) or not epoch:
-        raise WatchdogError('Running Pod has no lifecycle timestamp')
+    old = previous or {}
+    provider_start = parse_start(pod.get('startedAt'))
+    old_start = old.get('started_at')
+    start = provider_start if number(provider_start) else old_start if number(old_start) else now
+    restart = (number(provider_start) and old.get('start_known') is True
+               and provider_start != old_start)
     activity, metrics = usage(pod, config)
     runtime = pod.get('runtime') or {}
     uptime = runtime.get('uptime') if isinstance(runtime, dict) else None
     uptime = uptime if number(uptime) else None
-    old = previous or {}
-    last_sample = old.get('last_sample_at')
-    if (old.get('epoch') == epoch and number(last_sample) and now - last_sample >= 60
+    if (not restart and number(old.get('last_sample_at')) and now - old['last_sample_at'] >= 60
             and number(uptime) and uptime == old.get('uptime')):
-        activity = 'unknown'  # A frozen runtime counter is not a fresh idle sample.
-    discontinuity = (old.get('epoch') != epoch or not number(last_sample)
-                     or now < last_sample or now - last_sample > config.max_sample_gap_seconds
-                     or old.get('valid') is not True or not number(old.get('last_activity_at'))
-                     or old.get('last_activity_at', now) > now
-                     or (number(uptime) and number(old.get('uptime')) and uptime < old['uptime']))
-    last_activity = now if discontinuity else old['last_activity_at']
-    if activity in ('busy', 'unknown'):
+        activity = 'unknown'
+    last_activity = None if restart else old.get('last_activity_at')
+    if not number(last_activity) or last_activity < start:
+        last_activity = None
+    if activity == 'busy':
         last_activity = now
-    at = heartbeat_time(directory, identifier, now)
-    if at is not None:
-        last_activity = max(last_activity, at)
-    entry = {'epoch': epoch, 'last_sample_at': now, 'last_activity_at': last_activity,
-             'valid': activity != 'unknown', 'activity': activity, 'uptime': uptime,
-             'cpu_percent': None, 'gpu_percent': None, **metrics}
-    due = activity == 'idle' and now - last_activity >= config.idle_seconds
-    return entry, due
+    heartbeat_error = None
+    try:
+        at = heartbeat_time(directory, identifier, now)
+    except WatchdogError as error:
+        at, heartbeat_error = None, str(error)
+    if at is not None and at >= start:
+        last_activity = max(last_activity if last_activity is not None else at, at)
+    # Slots are cron's wall-clock five-minute boundaries. Never backfill a slot
+    # whose boundary preceded the Pod's start, and count repeated polls only once.
+    reset_slot = math.ceil(start / POLL_SECONDS) - 1
+    if last_activity is not None:
+        reset_slot = max(reset_slot, math.floor(last_activity / POLL_SECONDS))
+    idle_count = max(0, math.floor(now / POLL_SECONDS) - reset_slot)
+    entry = {'started_at': start, 'start_known': number(provider_start) or old.get('start_known', False),
+             'last_sample_at': now, 'last_activity_at': last_activity,
+             'activity': activity, 'uptime': uptime, 'idle_observations': idle_count,
+             'heartbeat_error': heartbeat_error, 'cpu_percent': None, 'gpu_percent': None, **metrics}
+    return entry, idle_count >= config.idle_observations
 
 
 class Watchdog:
     def __init__(self, api, config, directory, clock=time.time, emit=log):
         self.api, self.config, self.directory, self.clock, self.emit = api, config, directory, clock, emit
         self.path = directory / 'state.json'
-        self.state = read_json(self.path) if self.path.exists() else {'version': 1, 'pods': {}}
-        if (not isinstance(self.state, dict) or self.state.get('version') != 1
+        self.state = read_json(self.path) if self.path.exists() else {'version': STATE_VERSION, 'pods': {}}
+        if (not isinstance(self.state, dict) or self.state.get('version') != STATE_VERSION
                 or not isinstance(self.state.get('pods'), dict)
                 or any(not isinstance(v, dict) for v in self.state['pods'].values())):
-            raise WatchdogError('Invalid state file; refusing to act')
+            raise WatchdogError('Invalid/unsupported state file; use a fresh state directory')
 
     def save(self):
         atomic_json(self.path, self.state)
-
-    def invalidate(self, identifier, error):
-        self.state['pods'][identifier] = {'valid': False}
-        self.emit('pod_check_failed', pod_id=identifier, error=str(error))
 
     def check(self, apply=False):
         self.state['last_attempt_at'] = self.clock()
         self.state['last_mode'] = 'apply' if apply else 'dry-run'
         self.save()
-        errors = []
+        errors, listing_ok = [], True
         try:
             pods = self.api.list_pods()
             identifiers = [pod_id(p.get('id')) for p in pods]
             if len(identifiers) != len(set(identifiers)):
                 raise WatchdogError('Duplicate Pod IDs in listing')
         except WatchdogError as error:
-            self.state['pods'] = {identifier: {'valid': False} for identifier in self.state['pods']}
-            self.state['last_error'] = str(error)
-            self.save()
-            self.emit('check_failed', error=str(error))
-            return 1
+            listing_ok = False
+            errors.append('listing')
+            self.emit('list_failed', error=str(error), action='check cached/configured Pod IDs')
+            identifiers = set(self.state['pods']) | set(self.config.pod_ids)
+            pods = [{'id': pod_id(identifier)} for identifier in sorted(identifiers)]
         seen = set()
         for listed in pods:
             identifier = pod_id(listed['id'])
@@ -326,61 +344,49 @@ class Watchdog:
                     or identifier in self.config.exclude_pod_ids or listed.get('cluster')):
                 continue
             seen.add(identifier)
-            stopping = False
-            try:
-                pod = self.api.get(identifier)  # list runtime is always null; fetch live detail.
-                if pod.get('status') != 'RUNNING':
-                    self.state['pods'].pop(identifier, None)
-                    self.emit('pod_not_running', pod_id=identifier, status=pod.get('status'))
-                    continue
-                entry, due = observe(pod, self.state['pods'].get(identifier), self.config,
-                                     self.directory, self.clock())
-                self.state['pods'][identifier] = entry
-                self.save()
-                self.emit('pod_observed', pod_id=identifier, activity=entry['activity'],
-                          idle_seconds=round(entry['last_sample_at'] - entry['last_activity_at']),
-                          gpu_percent=entry['gpu_percent'], cpu_percent=entry['cpu_percent'], dry_run=not apply)
-                if entry['activity'] == 'unknown':
+            pod = listed
+            if pod.get('status') not in STOPPED_STATUSES:
+                try:
+                    pod = self.api.get(identifier)
+                except WatchdogError as error:
                     errors.append(identifier)
-                    self.emit('telemetry_unknown', pod_id=identifier, action='fresh idle period required')
-                if not due:
-                    continue
-                # Recheck lifecycle, CPU/GPU usage, and workload heartbeat just before stopping.
-                fresh = self.api.get(identifier)
-                if fresh.get('status') != 'RUNNING':
-                    self.state['pods'].pop(identifier, None)
-                    continue
-                entry, due = observe(fresh, entry, self.config, self.directory, self.clock())
-                self.state['pods'][identifier] = entry
-                self.save()
-                if not due:
-                    if entry['activity'] == 'unknown':
-                        errors.append(identifier)
-                        self.emit('telemetry_unknown', pod_id=identifier, action='fresh idle period required')
-                    self.emit('stop_cancelled', pod_id=identifier, activity=entry['activity'])
-                    continue
-                if not apply:
-                    self.emit('would_stop', pod_id=identifier)
-                    continue
-                stopping = True
-                self.emit('stop_requested', pod_id=identifier)
-                self.api.stop(identifier)
-                actual = self.api.get(identifier)
-                if actual.get('status') != 'EXITED':
-                    raise WatchdogError('Stop not confirmed as EXITED; retry on next invocation')
+                    pod = dict(listed, runtime=None)
+                    self.emit('poll_failed_counts_idle', pod_id=identifier, error=str(error))
+            if pod.get('status') in STOPPED_STATUSES:
                 self.state['pods'].pop(identifier, None)
-                self.emit('pod_stopped', pod_id=identifier, verified=True)
+                self.emit('pod_not_running', pod_id=identifier, status=pod.get('status'))
+                continue
+            entry, due = observe(pod, self.state['pods'].get(identifier), self.config,
+                                 self.directory, self.clock())
+            self.state['pods'][identifier] = entry
+            self.save()
+            self.emit('pod_observed', pod_id=identifier, activity=entry['activity'],
+                      idle_observations=entry['idle_observations'], gpu_percent=entry['gpu_percent'],
+                      cpu_percent=entry['cpu_percent'], dry_run=not apply)
+            if entry['heartbeat_error']:
+                self.emit('heartbeat_invalid_ignored', pod_id=identifier, error=entry['heartbeat_error'])
+            if not due:
+                continue
+            if not apply:
+                self.emit('would_stop', pod_id=identifier)
+                continue
+            # Act on this poll. No second telemetry fetch or heartbeat read.
+            try:
+                self.emit('stop_requested', pod_id=identifier, idle_observations=entry['idle_observations'])
+                response = self.api.stop(identifier)
+                if response.get('status') != 'EXITED':
+                    raise WatchdogError('Stop response is not EXITED; retry next invocation')
+                self.state['pods'].pop(identifier, None)
+                self.emit('pod_stopped', pod_id=identifier, confirmed_from_response=True)
             except WatchdogError as error:
                 errors.append(identifier)
-                if stopping:
-                    self.emit('stop_failed', pod_id=identifier, error=str(error), retry='next invocation')
-                else:
-                    self.invalidate(identifier, error)
+                self.emit('stop_failed', pod_id=identifier, error=str(error), retry='next invocation')
             finally:
                 self.save()
-        self.state['pods'] = {k: v for k, v in self.state['pods'].items() if k in seen}
+        if listing_ok:
+            self.state['pods'] = {k: v for k, v in self.state['pods'].items() if k in seen}
         now = self.clock()
-        self.state.update(last_completed_check=now, last_error=None if not errors else 'Pod checks failed: ' + ', '.join(errors))
+        self.state.update(last_completed_check=now, last_error=None if not errors else 'Checks failed: ' + ', '.join(errors))
         if not errors:
             self.state['last_successful_check'] = now
         self.save()

@@ -1,110 +1,117 @@
 # runpod-auto-stop
 
-A deterministic, standard-library-only Python watchdog for Runpod Pods. Run it
-once every five minutes from cron. It stops a Pod after an hour of sampled
-inactivity and verifies that the Pod actually entered `EXITED`. It never deletes
-Pods or volumes.
+A deterministic Runpod watchdog for cron. It stops a Pod once the latest poll
+shows **12 consecutive idle or missing five-minute observations**. It never
+deletes Pods or volumes.
 
-Requires Python 3.10+ and Linux (`fcntl` for locking). Uses Runpod REST API v2,
-with Pod read/write permission. No GraphQL permission or AI service is needed.
+Requires **Python 3.12+**, Linux (`fcntl` for locking), and a Runpod API key with
+Pod read/write permission. Runtime code uses only the standard library. No
+GraphQL permission or AI service is needed.
 
-## Idle policy
+## Activity and shutdown
 
-- GPU utilization of at least 1%, CPU utilization of at least 10%, or a workload
-  heartbeat counts as activity. GPU memory occupancy does not.
-- The first observation starts a full one-hour grace period. Timestamps persist
-  between invocations. Twelve five-minute samples span only 55 minutes; elapsed
-  time determines eligibility, never a sample count.
-- Missing/invalid telemetry, failed list/metric reads, clock rollback, Pod restart, or a
-  sampling gap longer than 15 minutes requires a fresh idle observation period.
-  Unknown telemetry is never silently treated as zero utilization. A frozen
-  runtime uptime counter also invalidates the observation.
-- Immediately before a stop, re-fetch the Pod and re-read its heartbeat. A new
-  workload or lifecycle change cancels the stop. Stop errors retry on subsequent
-  invocations; success requires a fresh API read showing `EXITED`.
+- **CPU utilization strictly greater than 2%** counts as activity; exactly 2%
+  does not. GPU utilization of at least 1% also counts as activity. A real
+  workload heartbeat counts as activity. GPU memory occupancy does not.
+- Positive activity resets the consecutive-idle count. Missing, invalid or
+  frozen telemetry counts as idle. Failed metric reads and missed scheduled
+  checks also count as missing observations, rather than granting extra time.
+- Counts use five-minute clock slots. Repeated checks within the same slot do
+  not inflate the count. If a poll is missed, the next invocation includes the
+  missing slots. An initial poll can include earlier missing slots since the
+  Pod's reported start time.
+- Slots whose scheduled boundary was before the Pod started are excluded.
+  A restarted Pod starts a new lifecycle count. If the API omits the start time,
+  counting begins at first observation, since an earlier start cannot be known.
+- As soon as the latest poll meets the threshold, issue the stop request.
+  **No pre-stop telemetry re-fetch or heartbeat re-read.** The stop response
+  must report `EXITED`; otherwise retry on the next invocation. There is no
+  separate post-stop fetch.
+- If listing fails, continue checking cached and explicitly configured Pod IDs.
+  API errors are logged and return a nonzero exit code, but do not reset idle
+  counts or prevent an eligible stop attempt. Failed stops retry next time.
 - All standalone Pods visible to the key are eligible, including CPU Pods.
-  Allow/exclude lists can narrow the scope. Cluster members are not managed.
+  Allow/exclude lists can narrow the scope. Cluster members are excluded by
+  Runpod's standalone Pod listing and managed through its separate cluster API.
 
-Utilization is an instantaneous sample, not an activity history. Five-minute
-polling can miss short bursts. Record heartbeats from real work to protect those
-jobs and CPU/network-heavy work below the utilization threshold. Health checks,
-open SSH sessions and a loaded model are not workload heartbeats. A hung job
-that continues sending heartbeats will continue to count as active.
+Utilization samples can miss short bursts. Send workload heartbeats to account
+for real jobs between polls. Health checks, open SSH sessions and a loaded model
+are not workload activity. A hung job that continues heartbeating counts as
+active. Invalid heartbeats are ignored rather than extending the idle period.
 
-Under regular polling, a Pod becomes eligible about 60–65 minutes after its last
-recorded activity. This is not an absolute cost cap: outages, unknown telemetry,
-locked Pods, insufficient API permissions or a stopped jump host can prevent a
-stop. Stopped Pods can still incur retained-storage charges.
+The policy favors shutting down. A working stop endpoint and sufficient API
+permissions are still required; authentication failures, network outages or
+locked Pods can prevent shutdown. Stopped Pods can retain disk charges.
 
-## Try without stopping anything
+## Credentials and dry-run
+
+Put the API key in a user-owned file at `~/.config/runpod-auto-stop/api-key`,
+with mode 600. The file may contain a plain token or one
+`export RUNPOD_APIKEY=...` / `export RUNPOD_API_KEY=...` assignment. Shell files
+are parsed, never executed. Alternatively, supply `RUNPOD_API_KEY` or
+`RUNPOD_APIKEY` in the environment for interactive checks.
 
 ```bash
-python3 runpod_auto_stop.py --key-file ~/setenv_runpod.sh check
-python3 runpod_auto_stop.py status
+python3 bin/runpod_auto_stop.py check
+python3 bin/runpod_auto_stop.py status
 ```
 
 `check` defaults to dry-run. Add `--apply` to allow actual stop requests. Dry-run
-still updates observation state, so enabling `--apply` can immediately stop Pods
-already observed idle for a full hour.
-
-Credentials can be `RUNPOD_API_KEY` / `RUNPOD_APIKEY` environment variables or a
-user-owned file with mode 600. The file can contain a plain token or a single
-`export RUNPOD_APIKEY=...` / `export RUNPOD_API_KEY=...` assignment. Shell files
-are parsed, never executed. Tokens and raw API responses are not logged. API redirects are refused so
-Authorization headers cannot be forwarded to a redirected endpoint.
-
-```bash
-python3 runpod_auto_stop.py heartbeat POD_ID
-```
-
-Run that from a job controller when real work starts, periodically while work is
-active (e.g. every minute), and when it ends. It needs no API credentials and
-can run while a watchdog check holds its own lock. Heartbeat paths are on this
-jump host, not on the rented Pod.
+updates observation state, so a later `--apply` may stop an already-eligible Pod
+immediately. A different private key file can be selected with `--key-file PATH`.
+Tokens and raw API responses are not logged. API redirects are refused to avoid
+forwarding Authorization headers.
 
 ## Cron
 
-From this checkout, first print the proposed crontab without changing anything:
+Print the proposed crontab without changing it:
 
 ```bash
-python3 install_cron.py --key-file ~/setenv_runpod.sh --apply
+python3 bin/install_cron.py --apply
 ```
 
 After review, install the five-minute job:
 
 ```bash
-python3 install_cron.py --key-file ~/setenv_runpod.sh --apply --install
+python3 bin/install_cron.py --apply --install
 ```
 
-Omit `--apply` to commission in dry-run mode. Re-running the installer updates
-its marked block without duplicating it or changing unrelated jobs. To remove
-only this job, use `python3 install_cron.py --remove`. No cron job is installed
-merely by cloning, testing, or running a check.
+Omit `--apply` to install in dry-run mode. Re-running the installer updates its
+marked block without duplicating it or changing unrelated jobs. Remove only
+this job with `python3 bin/install_cron.py --remove`. Cloning or testing the repo
+does not install cron.
 
-The generated job uses absolute paths, a `*/5 * * * *` schedule, GNU `timeout`
-(default 240 seconds plus 10 seconds before SIGKILL), and the watchdog's process
-lock. No background watchdog service or tmux session is required. The system's
-cron daemon and this jump host must be running. Changes to the checkout affect
-subsequent cron runs; keep it at a reviewed revision.
+The job uses absolute paths, a `*/5 * * * *` schedule, GNU `timeout` (default
+240 seconds plus 10 seconds before SIGKILL), and a nonblocking process lock.
+Cron must be running. No persistent watchdog process is needed. Subsequent
+invocations use the checkout's current code, so keep it at a reviewed revision.
 
-The installer requires a private credential file because cron does not inherit
-the interactive shell's exported variables. It parses the file without executing
-it, and puts only its path in the crontab. Configuration, state and log paths
-containing spaces or cron's special `%` character are quoted/escaped.
-
-Inspect operation:
+Cron needs a private credential file because it does not inherit the interactive
+shell's exported variables. The installer validates the file and stores only
+its path in the job. Spaces and cron's special `%` character are escaped.
 
 ```bash
 crontab -l
 tail -n 30 ~/.local/state/runpod-auto-stop/watchdog.log
-python3 runpod_auto_stop.py status
+python3 bin/runpod_auto_stop.py status
 ```
 
-The JSON status includes the latest check mode (`apply` or `dry-run`). It exits
-nonzero when no successful check exists, the last check failed, or success is
-older than 15 minutes. Override that age with `status --max-age-seconds 600`.
-Logs are appended to `~/.local/state/runpod-auto-stop/watchdog.log`, created with
-mode 600; ordinary log rotation can be configured if needed.
+Status shows the latest check mode, per-Pod counters and last successful check.
+It exits nonzero if no successful check exists, the last check failed, or success
+is older than 15 minutes. Override that limit with `status --max-age-seconds 600`.
+Logs are appended to the file above, created with mode 600. Ordinary log rotation
+can be configured if needed.
+
+## Workload heartbeats
+
+```bash
+python3 bin/runpod_auto_stop.py heartbeat POD_ID
+```
+
+A job controller should send this when work starts, periodically while it is
+active (e.g. every minute), and when it ends. It needs no API key and can run
+while a check holds its own lock. The controller and cron must share the same
+state directory.
 
 ## Configuration
 
@@ -112,12 +119,9 @@ Optional JSON at `~/.config/runpod-auto-stop/config.json`, or `--config PATH`:
 
 ```json
 {
-  "key_file": "~/setenv_runpod.sh",
-  "state_dir": "~/.local/state/runpod-auto-stop",
-  "idle_seconds": 3600,
-  "max_sample_gap_seconds": 900,
+  "idle_observations": 12,
   "gpu_busy_percent": 1,
-  "cpu_busy_percent": 10,
+  "cpu_busy_percent": 2,
   "request_timeout_seconds": 20,
   "max_run_seconds": 240,
   "pod_ids": [],
@@ -125,23 +129,21 @@ Optional JSON at `~/.config/runpod-auto-stop/config.json`, or `--config PATH`:
 }
 ```
 
-An empty `pod_ids` list selects all standalone Pods. `exclude_pod_ids` wins over
-`pod_ids`. State/heartbeats stay outside the repo, written atomically with private
-file permissions. `status` shows the last successful check, its age, errors and
-per-Pod activity timestamps without making network calls.
-
-JSON log events go to stdout. Nonzero exit means a check failed or telemetry was
-unknown. Checks use a nonblocking process lock so overlapping runs do not act
-concurrently. Every request has a timeout and each invocation has a time budget;
-cron should additionally impose an external process timeout.
+Optional `key_file` and `state_dir` settings override their standard locations.
+The default state directory is `~/.local/state/runpod-auto-stop`. Files are
+written atomically with private permissions outside the repo. An empty `pod_ids`
+list selects all standalone Pods; `exclude_pod_ids` takes precedence.
 
 ## Tests
 
 ```bash
-python3 -m unittest -v
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
 ```
 
-Tests use fake time/API responses. They do not create, rent or stop real Pods.
+The pytest suite lives in `tests/` and uses fake time and API responses. It does
+not create, rent or stop real Pods. Runnable scripts live in `bin/`.
 
 API contracts: [list Pods](https://docs.runpod.io/api-reference-v2/pods/list-pods),
 [Pod state transitions](https://docs.runpod.io/api-reference-v2/pods/trigger-a-pod-state-transition).
