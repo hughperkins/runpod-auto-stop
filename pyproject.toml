@@ -1,0 +1,15 @@
+[project]
+name = "runpod-auto-stop"
+version = "0.1.0"
+description = "A deterministic cron watchdog for idle Runpod Pods"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=9,<10"]
+
+[tool.pytest]
+minversion = "9.0"
+testpaths = ["tests"]
+pythonpath = ["bin"]
+addopts = ["-q"]
