@@ -174,6 +174,24 @@ class WatchdogTests(unittest.TestCase):
                     self.assertEqual(self.check(), 1)
                 self.clock.tick(); self.check(); self.assertFalse(self.api.stops)
 
+    def test_frozen_runtime_counter_does_not_establish_idle(self):
+        self.hour()
+        old=json.loads((self.directory/'state.json').read_text())['pods']['pod1']['uptime']
+        original=self.api.get
+        def frozen(identifier):
+            pod=original(identifier);pod['runtime']['uptime']=old;return pod
+        with patch.object(self.api,'get',side_effect=frozen):
+            self.assertEqual(self.check(),1)
+        self.assertFalse(self.api.stops)
+
+    def test_missing_metrics_on_final_recheck_are_unhealthy_and_cancel_stop(self):
+        self.hour();before=len(self.api.gets)
+        def disappear(count):
+            if count==before+2:self.api.pods['pod1']['runtime']=None
+        self.api.on_get=disappear
+        self.assertEqual(self.check(),1)
+        self.assertFalse(self.api.stops)
+
     def test_corrupt_state_refuses_to_act(self):
         (self.directory/'state.json').write_text('{')
         with self.assertRaises(app.WatchdogError): self.check()
@@ -201,7 +219,7 @@ class APITests(unittest.TestCase):
 
     def test_stop_is_post_action_never_delete(self):
         client = app.Runpod('secret', app.Settings())
-        with patch('urllib.request.urlopen', return_value=io.BytesIO(b'{"status":"EXITED"}')) as send:
+        with patch.object(client.opener, 'open', return_value=io.BytesIO(b'{"status":"EXITED"}')) as send:
             client.stop('pod1')
             req=send.call_args.args[0]
             self.assertEqual(req.method,'POST')
@@ -211,9 +229,29 @@ class APITests(unittest.TestCase):
     def test_api_error_does_not_expose_body_or_token(self):
         client=app.Runpod('secret-token', app.Settings())
         error=urllib.error.HTTPError('https://api.runpod.io/v2/pods',403,'secret-token',{},io.BytesIO(b'secret-token'))
-        with patch('urllib.request.urlopen',side_effect=error):
+        with patch.object(client.opener, 'open', side_effect=error):
             with self.assertRaises(app.WatchdogError)as caught:client.list_pods()
         self.assertNotIn('secret-token',str(caught.exception))
+
+    def test_redirect_does_not_forward_authorization(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler,HTTPServer
+        paths=[]
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                paths.append(self.path)
+                self.send_response(302 if self.path=='/' else 200)
+                self.send_header('Location',f'http://127.0.0.1:{self.server.server_port}/redirected')
+                self.end_headers()
+            def log_message(self,*args):pass
+        server=HTTPServer(('127.0.0.1',0),Handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        client=app.Runpod('secret-token',app.Settings())
+        try:
+            req=app.urllib.request.Request(f'http://127.0.0.1:{server.server_port}/',headers={'Authorization':'Bearer secret-token'})
+            with self.assertRaises(app.WatchdogError):client.opener.open(req,timeout=2)
+            self.assertEqual(paths,['/'])
+        finally:server.shutdown();server.server_close();thread.join()
 
     def test_parse_key_without_executing_shell(self):
         with tempfile.TemporaryDirectory()as temp, patch.dict(os.environ,{},clear=True):

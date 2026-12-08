@@ -77,7 +77,7 @@ def main(argv=None):
         if args.remove:
             proposed = replace_block(existing, '')
         else:
-            if args.config is not None and not args.config.exists():
+            if args.config is not None and not args.config.expanduser().exists():
                 raise watchdog.WatchdogError('Requested config file does not exist')
             config = watchdog.settings(args.config, state_dir=args.state_dir, key_file=args.key_file)
             block, output = cron_block(Path(__file__).with_name('runpod_auto_stop.py'), sys.executable,

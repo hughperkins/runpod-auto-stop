@@ -35,8 +35,11 @@ def log(event, **fields):
 
 
 def number(value, minimum=0, maximum=float('inf')):
-    return (type(value) in (int, float) and math.isfinite(value)
-            and minimum <= value <= maximum)
+    try:
+        return (type(value) in (int, float) and math.isfinite(value)
+                and minimum <= value <= maximum)
+    except OverflowError:
+        return False
 
 
 def pod_id(value):
@@ -148,10 +151,16 @@ def api_key(config, environ=None):
     return words[0]
 
 
+class RejectRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, message, headers, new_url):
+        raise WatchdogError('Refusing API redirect; Authorization must not be forwarded')
+
+
 class Runpod:
     def __init__(self, key, config):
         self.key, self.config = key, config
         self.deadline = time.monotonic() + config.max_run_seconds
+        self.opener = urllib.request.build_opener(RejectRedirect())
 
     def request(self, path, data=None):
         remaining = self.deadline - time.monotonic()
@@ -162,7 +171,7 @@ class Runpod:
             data=json.dumps(data).encode() if data is not None else None,
             headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': 'application/json'}, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=min(remaining, self.config.request_timeout_seconds)) as response:
+            with self.opener.open(request, timeout=min(remaining, self.config.request_timeout_seconds)) as response:
                 raw = response.read(16 * 1024 * 1024 + 1)
                 if len(raw) > 16 * 1024 * 1024:
                     raise WatchdogError('API response exceeds size limit')
@@ -247,7 +256,7 @@ def usage(pod, config):
 def observe(pod, previous, config, directory, now):
     """Advance a sampled idle interval. Unknowns/gaps/restarts require a fresh hour."""
     identifier = pod_id(pod.get('id'))
-    epoch = pod.get('startedAt') or pod.get('createdAt')
+    epoch = pod.get('startedAt')
     if not isinstance(epoch, str) or not epoch:
         raise WatchdogError('Running Pod has no lifecycle timestamp')
     activity, metrics = usage(pod, config)
@@ -256,9 +265,12 @@ def observe(pod, previous, config, directory, now):
     uptime = uptime if number(uptime) else None
     old = previous or {}
     last_sample = old.get('last_sample_at')
+    if (old.get('epoch') == epoch and number(last_sample) and now - last_sample >= 60
+            and number(uptime) and uptime == old.get('uptime')):
+        activity = 'unknown'  # A frozen runtime counter is not a fresh idle sample.
     discontinuity = (old.get('epoch') != epoch or not number(last_sample)
                      or now < last_sample or now - last_sample > config.max_sample_gap_seconds
-                     or not old.get('valid') or not number(old.get('last_activity_at'))
+                     or old.get('valid') is not True or not number(old.get('last_activity_at'))
                      or old.get('last_activity_at', now) > now
                      or (number(uptime) and number(old.get('uptime')) and uptime < old['uptime']))
     last_activity = now if discontinuity else old['last_activity_at']
@@ -342,6 +354,9 @@ class Watchdog:
                 self.state['pods'][identifier] = entry
                 self.save()
                 if not due:
+                    if entry['activity'] == 'unknown':
+                        errors.append(identifier)
+                        self.emit('telemetry_unknown', pod_id=identifier, action='fresh idle period required')
                     self.emit('stop_cancelled', pod_id=identifier, activity=entry['activity'])
                     continue
                 if not apply:
@@ -387,7 +402,7 @@ def main(argv=None):
     status.add_argument('--max-age-seconds', type=float, default=900)
     args = parser.parse_args(argv)
     try:
-        if args.config is not None and not args.config.exists():
+        if args.config is not None and not args.config.expanduser().exists():
             raise WatchdogError('Requested config file does not exist')
         config = settings(args.config, state_dir=args.state_dir, key_file=args.key_file)
         directory = Path(config.state_dir).expanduser().resolve()

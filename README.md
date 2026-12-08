@@ -15,9 +15,10 @@ with Pod read/write permission. No GraphQL permission or AI service is needed.
 - The first observation starts a full one-hour grace period. Timestamps persist
   between invocations. Twelve five-minute samples span only 55 minutes; elapsed
   time determines eligibility, never a sample count.
-- Missing/invalid telemetry, API failures, clock rollback, Pod restart, or a
+- Missing/invalid telemetry, failed list/metric reads, clock rollback, Pod restart, or a
   sampling gap longer than 15 minutes requires a fresh idle observation period.
-  Unknown telemetry is never silently treated as zero utilization.
+  Unknown telemetry is never silently treated as zero utilization. A frozen
+  runtime uptime counter also invalidates the observation.
 - Immediately before a stop, re-fetch the Pod and re-read its heartbeat. A new
   workload or lifecycle change cancels the stop. Stop errors retry on subsequent
   invocations; success requires a fresh API read showing `EXITED`.
@@ -49,7 +50,8 @@ already observed idle for a full hour.
 Credentials can be `RUNPOD_API_KEY` / `RUNPOD_APIKEY` environment variables or a
 user-owned file with mode 600. The file can contain a plain token or a single
 `export RUNPOD_APIKEY=...` / `export RUNPOD_API_KEY=...` assignment. Shell files
-are parsed, never executed. Tokens and raw API responses are not logged.
+are parsed, never executed. Tokens and raw API responses are not logged. API redirects are refused so
+Authorization headers cannot be forwarded to a redirected endpoint.
 
 ```bash
 python3 runpod_auto_stop.py heartbeat POD_ID
